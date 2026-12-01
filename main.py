@@ -32,7 +32,6 @@ if not MASTER_BOT_TOKEN:
 DB_PATH = "/data/bot_data.db" if os.path.isdir("/data") else "bot_data.db"
 
 def get_db():
-    # timeout=10 දැම්මේ එකට වඩා වැඩි bots run වෙද්දී Database lock වෙන එක නවත්තන්න
     return sqlite3.connect(DB_PATH, timeout=10)
 
 def init_database():
@@ -63,13 +62,20 @@ def init_database():
 # ========== GLOBAL BOT INSTANCES ==========
 BOT_INSTANCES: Dict[str, Application] = {}
 
-# ========== LIFESPAN MANAGER (FastAPI + Bot Integration) ==========
+# ========== LIFESPAN MANAGER ==========
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
+    # 1. Database Init
     init_database()
+    
+    # 2. Start Master Bot
     await start_master_bot()
+    
+    # 3. Restore existing Clone Bots (මේක තමයි Restart වුණාම bots ආයේ එන්න හේතුව)
+    await restore_clone_bots()
+    
     yield
+    
     # Shutdown
     for app_instance in BOT_INSTANCES.values():
         await app_instance.stop()
@@ -86,7 +92,8 @@ async def receive_webhook(request: Request, bot_token: str):
     update_data = await request.json()
     update = Update.de_json(update_data, application.bot)
     
-    await application.update_queue.put(update)
+    # ✅ මෙතන තමයි අර ප්‍රධාන fix එක. update_queue.put වෙනුවට process_update තියෙන්න ඕනේ
+    await application.process_update(update)
     return Response(status_code=200)
 
 @app.get("/")
@@ -99,21 +106,37 @@ async def start_new_clone_bot(bot_token: str, owner_id: int):
     if bot_token in BOT_INSTANCES:
         return
 
-    application = Application.builder().token(bot_token).build()
-    
-    # Handlers
-    application.add_handler(CommandHandler("start", lambda u, c: clone_start(u, c, owner_id)))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(owner_id), lambda u, c: clone_user_message(u, c, owner_id)))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(owner_id), lambda u, c: clone_admin_reply(u, c, owner_id)))
+    try:
+        application = Application.builder().token(bot_token).build()
+        
+        # Handlers
+        application.add_handler(CommandHandler("start", lambda u, c: clone_start(u, c, owner_id)))
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(owner_id), lambda u, c: clone_user_message(u, c, owner_id)))
+        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(owner_id), lambda u, c: clone_admin_reply(u, c, owner_id)))
 
-    # Webhook Set
-    webhook_url = f"{RAILWAY_STATIC_URL}/webhook/{bot_token}"
-    await application.bot.set_webhook(url=webhook_url)
-    await application.initialize()
-    await application.start()
+        # Webhook Set
+        webhook_url = f"{RAILWAY_STATIC_URL}/webhook/{bot_token}"
+        await application.bot.set_webhook(url=webhook_url)
+        await application.initialize()
+        await application.start()
 
-    BOT_INSTANCES[bot_token] = application
-    print(f"🚀 Clone Bot started: {bot_token} | Owner: {owner_id}")
+        BOT_INSTANCES[bot_token] = application
+        print(f"🚀 Clone Bot started: {bot_token} | Owner: {owner_id}")
+    except Exception as e:
+        print(f"❌ Failed to start clone bot {bot_token}: {e}")
+
+async def restore_clone_bots():
+    """Server restart වුණාම Database එකේ තියෙන bots ටික ආයේ load කරනවා"""
+    print("🔄 Restoring existing clone bots...")
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("SELECT bot_token, owner_id FROM master_bots WHERE is_active = 1")
+    bots = c.fetchall()
+    conn.close()
+
+    for bot_token, owner_id in bots:
+        if bot_token != MASTER_BOT_TOKEN: # Master bot එක ආයේ start කරන්නේ නෑ
+            await start_new_clone_bot(bot_token, owner_id)
 
 async def handle_new_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Master Bot එකට එන Token එක Validate කරලා Clone Bot එක start කරනවා"""
@@ -179,13 +202,16 @@ async def clone_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE,
     user = update.effective_user
     message = update.message
     
+    # text එකක් නැත්නම් (photo/voice) media කියලා යවනවා
+    msg_text = message.text if message.text else "📎 Media Message (Not supported yet)"
+    
     admin_msg = (
         f"📩 <b>New Message</b>\n"
         f"━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>User:</b> {user.mention_html()}\n"
         f"🆔 <b>ID:</b> <code>{user.id}</code>\n"
         f"━━━━━━━━━━━━━━━━━\n"
-        f"💬 {html.escape(message.text or 'Media')}\n"
+        f"💬 {html.escape(msg_text)}\n"
         f"━━━━━━━━━━━━━━━━━\n"
         f"<i>Reply to this message to respond</i>"
     )
