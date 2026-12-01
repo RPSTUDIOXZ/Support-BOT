@@ -258,7 +258,7 @@ async def master_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ❌ මම මෙතන තිබුණ Unauthorized check එක සම්පූර්ණයෙන්ම අයින් කළා
     keyboard = [[InlineKeyboardButton("🤖 Create New Clone Bot", callback_data="create_clone")]]
     await update.message.reply_text(
-        "👑 <b>Master Bot Control Panel</b>\n\n"
+        "⚡️ <b>Botify 0.1 Control Panel</b>\n\n"
         "Welcome! You can create your own custom bot here.\n\n"
         "Click the button below to start.",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard)
