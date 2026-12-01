@@ -3,14 +3,14 @@ import html
 import asyncio
 import logging
 import sqlite3
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Dict, Set, Optional
+from typing import Dict
 from fastapi import FastAPI, Request, Response
 import uvicorn
 import httpx
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
-from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -21,9 +21,9 @@ from telegram.ext import (
 )
 
 # ========== CONFIGURATION ==========
-MASTER_BOT_TOKEN = os.getenv("BOT_TOKEN") # මේක ඔයාගේ ප්‍රධාන Bot එකේ Token එක
-MASTER_ADMIN_ID = int(os.getenv("MASTER_ADMIN_ID", "8089143014")) # ඔයාගේ Telegram ID එක
-RAILWAY_STATIC_URL = os.getenv("RAILWAY_STATIC_URL", "https://your-app.up.railway.app") # Railway URL එක
+MASTER_BOT_TOKEN = os.getenv("BOT_TOKEN")
+MASTER_ADMIN_ID = int(os.getenv("MASTER_ADMIN_ID", "8089143014"))
+RAILWAY_STATIC_URL = os.getenv("RAILWAY_STATIC_URL", "https://your-app.up.railway.app").rstrip("/")
 
 if not MASTER_BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is not set!")
@@ -32,12 +32,12 @@ if not MASTER_BOT_TOKEN:
 DB_PATH = "/data/bot_data.db" if os.path.isdir("/data") else "bot_data.db"
 
 def get_db():
-    return sqlite3.connect(DB_PATH)
+    # timeout=10 දැම්මේ එකට වඩා වැඩි bots run වෙද්දී Database lock වෙන එක නවත්තන්න
+    return sqlite3.connect(DB_PATH, timeout=10)
 
 def init_database():
     conn = get_db()
     c = conn.cursor()
-    # Master Bot Database (ඔයාගේ bots track කරන්න)
     c.execute('''CREATE TABLE IF NOT EXISTS master_bots (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         owner_id INTEGER,
@@ -47,7 +47,6 @@ def init_database():
         is_active INTEGER DEFAULT 1
     )''')
     
-    # අලුත් Clone Bots වල Database (එකින් එකට වෙන වෙනම)
     c.execute('''CREATE TABLE IF NOT EXISTS users (
         user_id INTEGER, bot_owner_id INTEGER, username TEXT, first_name TEXT, 
         registered_date TEXT, last_active TEXT, message_count INTEGER DEFAULT 0,
@@ -58,17 +57,26 @@ def init_database():
         id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, bot_owner_id INTEGER, 
         message_text TEXT, created_date TEXT, is_sent INTEGER DEFAULT 0
     )''')
-    
     conn.commit()
     conn.close()
 
 # ========== GLOBAL BOT INSTANCES ==========
-# හැම clone bot එකක්ම මේකේ තියෙනවා. Key = Token, Value = Application Instance
 BOT_INSTANCES: Dict[str, Application] = {}
 
-# ========== FASTAPI SETUP ==========
-app = FastAPI()
+# ========== LIFESPAN MANAGER (FastAPI + Bot Integration) ==========
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    init_database()
+    await start_master_bot()
+    yield
+    # Shutdown
+    for app_instance in BOT_INSTANCES.values():
+        await app_instance.stop()
 
+app = FastAPI(lifespan=lifespan)
+
+# ========== FASTAPI WEBHOOK ENDPOINT ==========
 @app.post("/webhook/{bot_token}")
 async def receive_webhook(request: Request, bot_token: str):
     if bot_token not in BOT_INSTANCES:
@@ -83,9 +91,30 @@ async def receive_webhook(request: Request, bot_token: str):
 
 @app.get("/")
 async def root():
-    return {"status": "ok", "message": "Master Bot is running!"}
+    return {"status": "ok", "message": "Clone Bot System is running!"}
 
 # ========== CLONE BOT LOGIC ==========
+async def start_new_clone_bot(bot_token: str, owner_id: int):
+    """Bot එකක් dynamically start කරන function එක"""
+    if bot_token in BOT_INSTANCES:
+        return
+
+    application = Application.builder().token(bot_token).build()
+    
+    # Handlers
+    application.add_handler(CommandHandler("start", lambda u, c: clone_start(u, c, owner_id)))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(owner_id), lambda u, c: clone_user_message(u, c, owner_id)))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(owner_id), lambda u, c: clone_admin_reply(u, c, owner_id)))
+
+    # Webhook Set
+    webhook_url = f"{RAILWAY_STATIC_URL}/webhook/{bot_token}"
+    await application.bot.set_webhook(url=webhook_url)
+    await application.initialize()
+    await application.start()
+
+    BOT_INSTANCES[bot_token] = application
+    print(f"🚀 Clone Bot started: {bot_token} | Owner: {owner_id}")
+
 async def handle_new_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Master Bot එකට එන Token එක Validate කරලා Clone Bot එක start කරනවා"""
     bot_token = update.message.text.strip()
@@ -98,11 +127,11 @@ async def handle_new_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("⏳ Validating token and deploying your bot... Please wait.")
 
     try:
-        # Token එක හරිද කියලා check කරනවා
+        # Token එක valid ද කියලා check කරනවා
         async with httpx.AsyncClient() as client:
             resp = await client.get(f"https://api.telegram.org/bot{bot_token}/getMe")
             if resp.status_code != 200:
-                await update.message.reply_text("❌ This token is invalid or already in use by another server.")
+                await update.message.reply_text("❌ This token is invalid or already in use.")
                 return
             bot_username = resp.json()["result"]["username"]
 
@@ -115,8 +144,7 @@ async def handle_new_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.close()
 
         # අලුත් Bot එක deploy කරනවා
-        webhook_url = f"{RAILWAY_STATIC_URL}/webhook/{bot_token}"
-        await start_new_clone_bot(bot_token, owner_id, webhook_url)
+        await start_new_clone_bot(bot_token, owner_id)
 
         await update.message.reply_text(
             f"✅ <b>Success!</b>\n\n"
@@ -130,31 +158,10 @@ async def handle_new_bot(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ Error: {str(e)}")
         logging.error(f"Clone error: {e}")
 
-async def start_new_clone_bot(bot_token: str, owner_id: int, webhook_url: str):
-    """Bot එකක් dynamically start කරන function එක"""
-    if bot_token in BOT_INSTANCES:
-        return
-
-    application = Application.builder().token(bot_token).build()
-    
-    # අලුත් bot එකට handlers add කරනවා (මේකේ owner_id එක pass කරනවා)
-    application.add_handler(CommandHandler("start", lambda u, c: clone_start(u, c, owner_id)))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.User(owner_id), lambda u, c: clone_user_message(u, c, owner_id)))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.User(owner_id), lambda u, c: clone_admin_reply(u, c, owner_id)))
-
-    # Webhook set කරනවා
-    await application.bot.set_webhook(url=webhook_url)
-    await application.initialize()
-    await application.start()
-
-    BOT_INSTANCES[bot_token] = application
-    print(f"🚀 Clone Bot started: {bot_token} | Owner: {owner_id}")
-
 # ========== CLONE BOT HANDLERS ==========
 async def clone_start(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int):
     user = update.effective_user
     
-    # අලුත් User ව register කරනවා
     conn = get_db()
     c = conn.cursor()
     c.execute("INSERT OR REPLACE INTO users (user_id, bot_owner_id, username, first_name, registered_date, last_active) VALUES (?, ?, ?, ?, ?, ?)",
@@ -163,7 +170,7 @@ async def clone_start(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_
     conn.close()
 
     if user.id == owner_id:
-        await update.message.reply_text("👑 Welcome Admin! You are now in control of this bot.")
+        await update.message.reply_text("👑 Welcome Admin! You are now in control of this bot.\nUsers' messages will be forwarded here.")
         return
 
     await update.message.reply_text("👋 Welcome! Send your message and the admin will reply soon.")
@@ -172,7 +179,6 @@ async def clone_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE,
     user = update.effective_user
     message = update.message
     
-    # Admin ට message එක forward කරනවා
     admin_msg = (
         f"📩 <b>New Message</b>\n"
         f"━━━━━━━━━━━━━━━━━\n"
@@ -181,7 +187,7 @@ async def clone_user_message(update: Update, context: ContextTypes.DEFAULT_TYPE,
         f"━━━━━━━━━━━━━━━━━\n"
         f"💬 {html.escape(message.text or 'Media')}\n"
         f"━━━━━━━━━━━━━━━━━\n"
-        f"<i>Reply to respond</i>"
+        f"<i>Reply to this message to respond</i>"
     )
     
     try:
@@ -198,6 +204,13 @@ async def clone_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, 
         return
 
     user_id = context.bot_data.get(f"reply_{message.reply_to_message.message_id}")
+    if not user_id:
+        # Fallback: Regex to find ID from message if bot restarted
+        import re
+        match = re.search(r"🆔 <b>ID:</b> <code>(\d+)</code>", message.reply_to_message.text or "")
+        if match:
+            user_id = int(match.group(1))
+
     if not user_id:
         await message.reply_text("⚠️ Could not find User ID.")
         return
@@ -219,13 +232,13 @@ async def clone_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 # ========== MASTER BOT HANDLERS ==========
 async def master_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != MASTER_ADMIN_ID:
-        await update.message.reply_text("⛔ Unauthorized.")
+        await update.message.reply_text("⛔ Unauthorized. You are not the system owner.")
         return
 
     keyboard = [[InlineKeyboardButton("🤖 Create New Clone Bot", callback_data="create_clone")]]
     await update.message.reply_text(
         "👑 <b>Master Bot Control Panel</b>\n\n"
-        "Welcome! Here you can manage your system.",
+        "Welcome! You can create new bots for your customers here.",
         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
@@ -247,17 +260,13 @@ async def master_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_new_bot(update, context)
 
 # ========== INITIALIZATION ==========
-async def post_init(application: Application):
-    await application.bot.set_my_commands([BotCommand("start", "Master Panel")])
-
 async def start_master_bot():
     master_app = Application.builder().token(MASTER_BOT_TOKEN).build()
     master_app.add_handler(CommandHandler("start", master_start))
     master_app.add_handler(CallbackQueryHandler(master_callback))
     master_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, master_message))
-    master_app.post_init = post_init
-
-    # Master Bot එක Webhook එකෙන් run කරනවා
+    
+    # Master Bot Webhook
     webhook_url = f"{RAILWAY_STATIC_URL}/webhook/{MASTER_BOT_TOKEN}"
     await master_app.bot.set_webhook(url=webhook_url)
     await master_app.initialize()
@@ -267,12 +276,5 @@ async def start_master_bot():
     print("👑 Master Bot is running!")
 
 if __name__ == "__main__":
-    init_database()
-    
-    # Master bot එක start කරනවා
-    loop = asyncio.get_event_loop()
-    loop.run_until_complete(start_master_bot())
-    
-    # FastAPI server එක run කරනවා (Railway PORT එකට)
     port = int(os.getenv("PORT", 8080))
     uvicorn.run(app, host="0.0.0.0", port=port)
