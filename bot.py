@@ -20,13 +20,13 @@ from telegram.ext import (
     filters,
 )
 
+
 # ========== CONFIGURATION ==========
-BOT_TOKEN = os.getenv("8903418128:AAH5liofD-c0qoGwhsvMQGWzwILcx16u4xc", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8903418128:AAH5liofD-c0qoGwhsvMQGWzwILcx16u4xc")
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is not set!")
 
-ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "8089143014").split(",") if x.strip()]
-
+ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "8089143014,6988392496").split(",") if x.strip()]
 # ========== DATABASE PATH ==========
 def _get_db_path() -> str:
     env_path = os.getenv("DB_PATH")
